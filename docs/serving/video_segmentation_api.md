@@ -11,10 +11,10 @@ Supported models: [SAM 3](../models/supported_models.md) (`facebook/sam3`),
 from its Transformers-format `Sam3VideoModel` checkpoint, which carries the
 detector and the memory tracker, and SAM 3.1 (`facebook/sam3.1`) from Meta's
 native checkpoint converted to safetensors. `facebook/sam3.1` ships only
-`sam3.1_multiplex.pt`, which the loader does not read: convert it yourself to a
-local model directory with `config.json`, the tokenizer files and a
-`sam3*.safetensors` file that holds the `tracker.model.*` multiplex tracker
-tensors next to the detector (no conversion script is provided; loading the
+`sam3.1_multiplex.pt`, which the loader does not read: convert it to a local
+model directory with `tools/convert_sam31_checkpoint.py` (it writes
+`config.json`, the tokenizer files and a safetensors file that holds the
+`tracker.model.*` multiplex tracker tensors next to the detector; loading the
 native `.pt` directly is not supported yet). SAM 3.1 tracks one text prompt per request
 and at most 128 objects at once (new detections beyond that are ignored), and was validated on AMD Instinct MI300X. Checkpoints without tracker weights serve
 [image segmentation](image_segmentation_api.md) only. See the

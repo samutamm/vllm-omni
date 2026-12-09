@@ -20,6 +20,7 @@ masks, ``xyxy`` pixel boxes and scores.
 from __future__ import annotations
 
 import itertools
+import os
 import sys
 from collections.abc import Iterable, Iterator
 from typing import Any
@@ -181,6 +182,26 @@ def rle_counts(masks: torch.Tensor) -> list[list[int]]:
     return encoded
 
 
+def _raise_if_native_sam31_checkpoint(model: str, revision: str | None) -> None:
+    """Replace the opaque "Cannot find any model weights" with a pointer to the converter."""
+    names: list[str] = []
+    try:
+        if os.path.isdir(model):
+            names = os.listdir(model)
+        else:
+            from huggingface_hub import snapshot_download
+
+            names = os.listdir(snapshot_download(model, revision=revision, local_files_only=True))
+    except Exception:  # best effort only; the normal loader reports real problems
+        return
+    if "sam3.1_multiplex.pt" in names and not any(name.endswith(".safetensors") for name in names):
+        raise ValueError(
+            f"{model!r} holds only Meta's native sam3.1_multiplex.pt, which the loader cannot read. "
+            "Convert it first: python tools/convert_sam31_checkpoint.py --sam31 <snapshot> --out <dir>, "
+            "then serve <dir>."
+        )
+
+
 class Sam3Pipeline(nn.Module, SupportImageInput):
     """Registered for both ``Sam3Model`` (image) and ``Sam3VideoModel`` (combined) checkpoints."""
 
@@ -188,6 +209,7 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
         super().__init__()
         self.od_config = od_config
         model = od_config.model
+        _raise_if_native_sam31_checkpoint(model, od_config.revision)
         config = get_hf_file_to_dict("config.json", model)
         if not config:
             raise ValueError(f"SAM3 checkpoint {model!r} has no config.json")
