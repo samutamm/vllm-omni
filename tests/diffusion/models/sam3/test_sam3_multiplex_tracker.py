@@ -369,3 +369,70 @@ def test_load_multiplex_weights_maps_native_names_and_rejects_bad_checkpoints():
         load_sam3_multiplex_weights(target, target_neck, [(name, torch.zeros(*tensor.shape, 1))] + weights[1:])
     with pytest.raises(ValueError, match="no weights for the tracker"):
         load_sam3_multiplex_weights(target, target_neck, weights[1:])
+
+
+class _FakeAiter:
+    """Stands in for an aiter build with the hd32 kernel; computes the same attention with SDPA."""
+
+    def __init__(self, supported: bool):
+        self.supported = supported
+        self.calls: list[tuple[int, ...]] = []
+
+    def can_use_fmha_hd32(self, q, k, v):
+        return self.supported
+
+    def fmha_fwd_hd32(self, q, k, v):
+        assert q.shape[-1] == 32 and q.shape[2] == k.shape[2], "token-major [B, S, H, D] inputs"
+        assert q.dtype == k.dtype == v.dtype == torch.bfloat16 and k.stride() == v.stride()
+        self.calls.append(tuple(q.shape))
+        out = torch.nn.functional.scaled_dot_product_attention(*(x.transpose(1, 2) for x in (q, k, v)))
+        return out.transpose(1, 2).contiguous()
+
+
+def _attend_inputs(layer):
+    torch.manual_seed(0)
+    heads, dim = layer.num_heads, 32
+    q, k, v = (torch.randn(2, n, heads * dim) for n in (6, 9, 9))
+    cos = torch.ones(1, 1, 1, 1)  # identity rotation
+    return q, k, v, (cos, torch.zeros_like(cos))
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_memory_attention_uses_the_aiter_kernel_only_when_it_accepts_the_inputs(monkeypatch, supported):
+    from vllm_omni.diffusion.models.sam3 import sam3_multiplex_tracker as tracker_module
+
+    layer = tracker_module.Sam3MultiplexMemoryAttentionLayer(tiny_config()).eval()
+    q, k, v, rope = _attend_inputs(layer)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        monkeypatch.setattr(tracker_module, "_aiter_fmha_hd32", lambda: None)
+        expected = layer._attend(q, k, v, rope, 0, False)
+        fake = _FakeAiter(supported)
+        monkeypatch.setattr(tracker_module, "_aiter_fmha_hd32", lambda: fake)
+        out = layer._attend(q, k, v, rope, 0, False)
+    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+    assert bool(fake.calls) is supported
+
+
+def test_memory_attention_keeps_sdpa_outside_bf16_autocast(monkeypatch):
+    from vllm_omni.diffusion.models.sam3 import sam3_multiplex_tracker as tracker_module
+
+    layer = tracker_module.Sam3MultiplexMemoryAttentionLayer(tiny_config()).eval()
+    q, k, v, rope = _attend_inputs(layer)
+    fake = _FakeAiter(True)
+    monkeypatch.setattr(tracker_module, "_aiter_fmha_hd32", lambda: fake)
+    layer._attend(q, k, v, rope, 0, False)
+    assert not fake.calls, "fp32 attention must not be downcast to the bf16 kernel"
+
+
+def test_aiter_lookup_is_none_without_the_kernel(monkeypatch):
+    import sys
+    import types
+
+    from vllm_omni.diffusion.models.sam3 import sam3_multiplex_tracker as tracker_module
+
+    tracker_module._aiter_fmha_hd32.cache_clear()
+    monkeypatch.setitem(sys.modules, "aiter", types.ModuleType("aiter"))
+    try:
+        assert tracker_module._aiter_fmha_hd32() is None
+    finally:
+        tracker_module._aiter_fmha_hd32.cache_clear()

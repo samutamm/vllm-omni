@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -225,6 +226,20 @@ class Sam3MultiplexMemoryEncoder(nn.Module):
         return x, pos.to(x.dtype)
 
 
+def _autocasting_to_bf16(x: torch.Tensor) -> bool:
+    return torch.is_autocast_enabled(x.device.type) and torch.get_autocast_dtype(x.device.type) == torch.bfloat16
+
+
+@functools.cache
+def _aiter_fmha_hd32():
+    """aiter with its bf16 head-dim-32 attention (gfx942, ROCm/aiter#9147), or None when this aiter build lacks it."""
+    try:
+        import aiter
+    except ImportError:
+        return None
+    return aiter if hasattr(aiter, "fmha_fwd_hd32") and hasattr(aiter, "can_use_fmha_hd32") else None
+
+
 class Sam3MultiplexMemoryAttentionLayer(nn.Module):
     def __init__(self, config: Sam3MultiplexTrackerConfig):
         super().__init__()
@@ -257,6 +272,13 @@ class Sam3MultiplexMemoryAttentionLayer(nn.Module):
         q, k = apply_rotary_pos_emb_2d(
             q, k, cos, sin, num_k_exclude_rope=num_k_exclude_rope, repeat_freqs_k=repeat_freqs_k
         )
+        aiter = _aiter_fmha_hd32()
+        if aiter is not None and _autocasting_to_bf16(q):
+            # The same bf16 cast autocast applies to SDPA; the kernel wants identical token-major strides for k and v.
+            qt, kt, vt = (x.transpose(1, 2).to(torch.bfloat16) for x in (q, k, v))  # [B, S, H, D]
+            kt, vt = kt.contiguous(), vt.contiguous()
+            if aiter.can_use_fmha_hd32(qt, kt, vt):
+                return aiter.fmha_fwd_hd32(qt, kt, vt).reshape(batch, n, channels)
         out = F.scaled_dot_product_attention(q, k, v)
         return out.transpose(1, 2).reshape(batch, n, channels)
 
