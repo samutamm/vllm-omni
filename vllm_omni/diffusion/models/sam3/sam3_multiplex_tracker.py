@@ -266,21 +266,43 @@ class Sam3MultiplexMemoryAttentionLayer(nn.Module):
         batch, n, channels = q.shape
         heads = self.num_heads
         q, k, v = (x.reshape(x.shape[0], x.shape[1], heads, -1).transpose(1, 2) for x in (q, k, v))
+        cos, sin = rope
+        aiter = _aiter_fmha_hd32()
+        if aiter is not None and _autocasting_to_bf16(q):
+            out = self._attend_hd32(aiter, q, k, v, cos, sin, num_k_exclude_rope)
+            if out is not None:
+                return out.reshape(batch, n, channels)
         if k.shape[0] != batch:
             k, v = k.expand(batch, -1, -1, -1), v.expand(batch, -1, -1, -1)
-        cos, sin = rope
         q, k = apply_rotary_pos_emb_2d(
             q, k, cos, sin, num_k_exclude_rope=num_k_exclude_rope, repeat_freqs_k=repeat_freqs_k
         )
-        aiter = _aiter_fmha_hd32()
-        if aiter is not None and _autocasting_to_bf16(q):
-            # The same bf16 cast autocast applies to SDPA; the kernel wants identical token-major strides for k and v.
-            qt, kt, vt = (x.transpose(1, 2).to(torch.bfloat16) for x in (q, k, v))  # [B, S, H, D]
-            kt, vt = kt.contiguous(), vt.contiguous()
-            if aiter.can_use_fmha_hd32(qt, kt, vt):
-                return aiter.fmha_fwd_hd32(qt, kt, vt).reshape(batch, n, channels)
         out = F.scaled_dot_product_attention(q, k, v)
         return out.transpose(1, 2).reshape(batch, n, channels)
+
+    @staticmethod
+    def _attend_hd32(aiter, q, k, v, cos, sin, num_k_exclude_rope: int) -> torch.Tensor | None:
+        """RoPE and attention in aiter's bf16 head-dim-32 kernels; None when they do not accept the inputs.
+
+        Same bf16 cast autocast applies to SDPA. The kernels rotate adjacent pairs in fp32, like ``rotate_pairwise``,
+        with table row = token % length, which is how the memory keys repeat the query positions. Keys and values
+        shared by all batch elements are prepared once and then expanded.
+        """
+        batch = q.shape[0]
+        qt, kt, vt = (x.transpose(1, 2).to(torch.bfloat16) for x in (q, k, v))  # [B, S, H, D]
+        kt, vt = kt.contiguous(), vt.contiguous()  # the kernel wants identical token-major strides for k and v
+        if kt.shape[0] != batch:
+            if not aiter.can_use_fmha_hd32(qt, kt.expand(batch, -1, -1, -1), vt.expand(batch, -1, -1, -1)):
+                return None
+        elif not aiter.can_use_fmha_hd32(qt, kt, vt):
+            return None
+        table = torch.complex(cos[0, :, ::2].float().contiguous(), sin[0, :, ::2].float().contiguous())
+        num_rope = kt.shape[1] - num_k_exclude_rope
+        if num_rope > 0:
+            kt = aiter.fmha_hd32_rope_k(kt, table, num_rope)
+        if kt.shape[0] != batch:
+            kt, vt = kt.expand(batch, -1, -1, -1), vt.expand(batch, -1, -1, -1)
+        return aiter.fmha_fwd_hd32(qt, kt, vt, rope_freqs=table)
 
     def forward(self, image, tgt, memory_image, memory, memory_image_pos, rope, num_k_exclude_rope: int = 0):
         x = self.norm1(tgt)

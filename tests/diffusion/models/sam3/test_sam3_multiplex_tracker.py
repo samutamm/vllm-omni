@@ -371,46 +371,68 @@ def test_load_multiplex_weights_maps_native_names_and_rejects_bad_checkpoints():
         load_sam3_multiplex_weights(target, target_neck, weights[1:])
 
 
+def _rotate_adjacent_pairs(x, table, num_rows):
+    """x [B, S, H, 32] -> rotate the first num_rows tokens by table[token % L] (complex [L, 16]); fp32 math, bf16 result."""
+    pairs = torch.view_as_complex(x.float().reshape(*x.shape[:-1], 16, 2))
+    rows = table[torch.arange(num_rows) % table.shape[0]][None, :, None, :]
+    rotated = torch.view_as_real(pairs[:, :num_rows] * rows).reshape(*x.shape[:1], num_rows, *x.shape[2:])
+    return torch.cat([rotated.to(x.dtype), x[:, num_rows:]], dim=1)
+
+
 class _FakeAiter:
-    """Stands in for an aiter build with the hd32 kernel; computes the same attention with SDPA."""
+    """Stands in for an aiter build with the hd32 kernels; computes the same with plain torch."""
 
     def __init__(self, supported: bool):
         self.supported = supported
         self.calls: list[tuple[int, ...]] = []
+        self.rope_k_calls: list[int] = []
 
     def can_use_fmha_hd32(self, q, k, v):
         return self.supported
 
-    def fmha_fwd_hd32(self, q, k, v):
+    def fmha_hd32_rope_k(self, k, rope_freqs, n_rope):
+        self.rope_k_calls.append((k.shape[0], n_rope))
+        return _rotate_adjacent_pairs(k, rope_freqs, n_rope)
+
+    def fmha_fwd_hd32(self, q, k, v, rope_freqs=None):
         assert q.shape[-1] == 32 and q.shape[2] == k.shape[2], "token-major [B, S, H, D] inputs"
         assert q.dtype == k.dtype == v.dtype == torch.bfloat16 and k.stride() == v.stride()
         self.calls.append(tuple(q.shape))
+        q = _rotate_adjacent_pairs(q, rope_freqs, q.shape[1])
         out = torch.nn.functional.scaled_dot_product_attention(*(x.transpose(1, 2) for x in (q, k, v)))
         return out.transpose(1, 2).contiguous()
 
 
-def _attend_inputs(layer):
+def _attend_inputs(layer, q_len=6, k_len=18, k_batch=2):
+    """Real rotation angles in the layout Sam3TrackerVisionRotaryEmbedding returns: [1, L, 32], pairs repeated."""
     torch.manual_seed(0)
     heads, dim = layer.num_heads, 32
-    q, k, v = (torch.randn(2, n, heads * dim) for n in (6, 9, 9))
-    cos = torch.ones(1, 1, 1, 1)  # identity rotation
-    return q, k, v, (cos, torch.zeros_like(cos))
+    q = torch.randn(2, q_len, heads * dim)
+    k, v = (torch.randn(k_batch, k_len, heads * dim) for _ in range(2))
+    angles = torch.rand(q_len, 16) * 6.0
+    cos, sin = (f(angles)[None].repeat_interleave(2, dim=-1) for f in (torch.cos, torch.sin))
+    return q, k, v, (cos, sin)
 
 
 @pytest.mark.parametrize("supported", [True, False])
-def test_memory_attention_uses_the_aiter_kernel_only_when_it_accepts_the_inputs(monkeypatch, supported):
+@pytest.mark.parametrize("k_batch", [2, 1], ids=["own_keys", "shared_keys"])
+@pytest.mark.parametrize(("k_len", "exclude", "repeat"), [(6, 0, False), (18, 0, True), (16, 4, True)])
+def test_memory_attention_uses_the_aiter_kernels_only_when_they_accept_the_inputs(
+    monkeypatch, supported, k_batch, k_len, exclude, repeat
+):
     from vllm_omni.diffusion.models.sam3 import sam3_multiplex_tracker as tracker_module
 
     layer = tracker_module.Sam3MultiplexMemoryAttentionLayer(tiny_config()).eval()
-    q, k, v, rope = _attend_inputs(layer)
+    q, k, v, rope = _attend_inputs(layer, k_len=k_len, k_batch=k_batch)
     with torch.autocast("cpu", dtype=torch.bfloat16):
         monkeypatch.setattr(tracker_module, "_aiter_fmha_hd32", lambda: None)
-        expected = layer._attend(q, k, v, rope, 0, False)
+        expected = layer._attend(q, k, v, rope, exclude, repeat)
         fake = _FakeAiter(supported)
         monkeypatch.setattr(tracker_module, "_aiter_fmha_hd32", lambda: fake)
-        out = layer._attend(q, k, v, rope, 0, False)
-    torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+        out = layer._attend(q, k, v, rope, exclude, repeat)
+    torch.testing.assert_close(out, expected, atol=3e-2, rtol=3e-2)
     assert bool(fake.calls) is supported
+    assert fake.rope_k_calls == ([(k_batch, k_len - exclude)] if supported else []), "keys are rotated before expanding"
 
 
 def test_memory_attention_keeps_sdpa_outside_bf16_autocast(monkeypatch):
@@ -420,7 +442,7 @@ def test_memory_attention_keeps_sdpa_outside_bf16_autocast(monkeypatch):
     q, k, v, rope = _attend_inputs(layer)
     fake = _FakeAiter(True)
     monkeypatch.setattr(tracker_module, "_aiter_fmha_hd32", lambda: fake)
-    layer._attend(q, k, v, rope, 0, False)
+    layer._attend(q, k, v, rope, 0, True)
     assert not fake.calls, "fp32 attention must not be downcast to the bf16 kernel"
 
 
