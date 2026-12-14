@@ -458,3 +458,62 @@ def test_aiter_lookup_is_none_without_the_kernel(monkeypatch):
         assert tracker_module._aiter_fmha_hd32() is None
     finally:
         tracker_module._aiter_fmha_hd32.cache_clear()
+
+
+def test_memory_attention_keys_are_built_in_place_with_identical_bf16_values(monkeypatch):
+    from vllm_omni.diffusion.models.sam3 import sam3_multiplex_tracker as tracker_module
+
+    layer = tracker_module.Sam3MultiplexMemoryAttentionLayer(tiny_config()).eval()
+    d = layer.self_attn_q_proj.in_features
+    torch.manual_seed(0)
+    q_len, k_len, batch = 6, 18, 2
+    _, _, _, rope = _attend_inputs(layer, q_len=q_len, k_len=k_len)
+    image, memory_image_pos = torch.randn(1, q_len, d), torch.randn(1, k_len, d)
+    tgt, memory = torch.randn(batch, q_len, d), torch.randn(batch, k_len, d)
+    memory_image = torch.randn(1, k_len, d).to(torch.bfloat16)
+    seen = {}
+
+    def run(aiter):
+        monkeypatch.setattr(tracker_module, "_aiter_fmha_hd32", lambda: aiter)
+        original = layer._attend
+
+        def spy(q, k, v, *args):
+            seen.setdefault(aiter is None, []).append(k)
+            return original(q, k, v, *args)
+
+        monkeypatch.setattr(layer, "_attend", spy)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            return layer(image, tgt, memory_image, memory, memory_image_pos, rope, 0)
+
+    reference = run(None)
+    out = run(_FakeAiter(True))
+    torch.testing.assert_close(out, reference, atol=3e-2, rtol=3e-2)
+    sdpa_k, fused_k = seen[True][1], seen[False][1]  # the second _attend call of each run is the cross attention
+    assert fused_k.dtype == torch.bfloat16 and sdpa_k.dtype == torch.float32
+    assert torch.equal(fused_k, sdpa_k.to(torch.bfloat16)), "in-place accumulation must round exactly like the fp32 sum"
+
+
+def test_memory_encoder_casts_memory_once_under_bf16_autocast():
+    encoder = Sam3MultiplexMemoryAttentionEncoder(tiny_config()).eval()
+    seen = []
+    for layer in encoder.layers:
+        layer.register_forward_pre_hook(lambda mod, args: seen.append(args[3]))
+    n, buckets = GRID * GRID, 2
+    args = (torch.randn(1, n, HIDDEN), torch.randn(buckets, n, HIDDEN), torch.randn(1, n, HIDDEN))
+    kwargs = dict(
+        memory=torch.randn(buckets, n, HIDDEN),
+        src_pos=torch.randn(1, n, HIDDEN),
+        memory_image_pos=torch.randn(1, n, HIDDEN),
+    )
+
+    def run():
+        seen.clear()
+        return encoder(args[0], args[1], args[2], kwargs["memory"], kwargs["src_pos"], kwargs["memory_image_pos"])
+
+    with torch.no_grad():
+        run()
+        assert [m.dtype for m in seen] == [torch.float32] * 2
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            run()
+    assert [m.dtype for m in seen] == [torch.bfloat16] * 2
+    assert seen[0] is seen[1], "one cast shared by all layers"

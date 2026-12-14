@@ -310,7 +310,12 @@ class Sam3MultiplexMemoryAttentionLayer(nn.Module):
         tgt = tgt + self.self_attn_out_proj(out)
         x = self.norm2(tgt)
         q = self.image_cross_attn_q_proj(image) + self.cross_attn_q_proj(x)
-        k = self.image_cross_attn_k_proj(memory_image) + self.cross_attn_k_proj(memory) + memory_image_pos
+        if _aiter_fmha_hd32() is not None and _autocasting_to_bf16(tgt):
+            # The kernel path casts k to bf16 anyway: accumulate in place in bf16 (fp32 math inside the add) instead of
+            # materializing an fp32 [batch, memory tokens, channels] sum.
+            k = self.cross_attn_k_proj(memory).add_(self.image_cross_attn_k_proj(memory_image)).add_(memory_image_pos)
+        else:
+            k = self.image_cross_attn_k_proj(memory_image) + self.cross_attn_k_proj(memory) + memory_image_pos
         out = self._attend(q, k, self.cross_attn_v_proj(memory), rope, num_k_exclude_rope, True)
         tgt = tgt + self.cross_attn_out_proj(out)
         x = self.norm3(tgt)
@@ -350,6 +355,8 @@ class Sam3MultiplexMemoryAttentionEncoder(nn.Module):
             memory_image = torch.cat([memory_image, pad], dim=1)
             memory_image_pos = torch.cat([memory_image_pos, obj_ptr_pos[0:1]], dim=1)
         rope = self.rotary_emb(self.position_ids)
+        if _autocasting_to_bf16(output):
+            memory = memory.to(torch.bfloat16)  # every layer's k and v projections would cast it to bf16 anyway
         for layer in self.layers:
             output = layer(image, output, memory_image, memory, memory_image_pos, rope, num_obj_ptr_tokens)
         return self.norm(output)
