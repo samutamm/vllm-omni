@@ -71,12 +71,16 @@ class Sam3VideoConfig:
 
 
 def mask_iou(masks_a: torch.Tensor, masks_b: torch.Tensor) -> torch.Tensor:
-    """Pairwise IoU of boolean masks [N, H, W] x [M, H, W] -> [N, M]."""
-    flat_a = masks_a.flatten(1).unsqueeze(1)
-    flat_b = masks_b.flatten(1).unsqueeze(0)
-    intersection = (flat_a & flat_b).sum(dim=2).float()
-    union = (flat_a | flat_b).sum(dim=2).float()
-    return intersection / union.clamp(min=1)
+    """Pairwise IoU of boolean masks [N, H, W] x [M, H, W] -> [N, M].
+
+    The pixel counts are integers below 2**24, so fp32 holds them exactly; autocast is off so the matmul is not
+    rounded to bf16. This avoids materializing an [N, M, H*W] boolean tensor (and its int64 sum) twice.
+    """
+    with torch.autocast(masks_a.device.type, enabled=False):
+        flat_a, flat_b = masks_a.flatten(1).float(), masks_b.flatten(1).float()
+        intersection = flat_a @ flat_b.T
+        union = flat_a.sum(1)[:, None] + flat_b.sum(1)[None, :] - intersection
+        return intersection / union.clamp(min=1)
 
 
 def generic_nms(ious: torch.Tensor, scores: torch.Tensor, iou_threshold: float) -> torch.Tensor:
