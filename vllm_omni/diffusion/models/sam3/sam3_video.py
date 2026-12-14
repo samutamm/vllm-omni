@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from torchvision.ops import masks_to_boxes
 
 from vllm_omni.diffusion.models.sam3.sam3_model import Sam3Detector, Sam3VisionNeck, _fields
+from vllm_omni.diffusion.models.sam3.sam3_non_overlap_kernel import can_use_non_overlap_kernel, non_overlapping
 from vllm_omni.diffusion.models.sam3.sam3_tracker import Sam3Tracker, Sam3TrackerObjectState
 
 NO_OBJ_LOGIT = -10.0
@@ -137,6 +138,8 @@ def _non_overlapping(pred_masks: torch.Tensor) -> torch.Tensor:
     """Keep only the highest-scoring object at every pixel of [N, 1, H, W] scores."""
     if pred_masks.size(0) == 1:
         return pred_masks
+    if can_use_non_overlap_kernel(pred_masks):
+        return non_overlapping(pred_masks)
     owner = torch.argmax(pred_masks, dim=0, keepdim=True)
     keep = owner == torch.arange(pred_masks.size(0), device=pred_masks.device)[:, None, None, None]
     return torch.where(keep, pred_masks, torch.clamp(pred_masks, max=-10.0))
